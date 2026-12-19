@@ -1,0 +1,273 @@
+<!DOCTYPE html>
+<html lang="hu">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#141518">
+<title>Maple Remote</title>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; font-family: system-ui, "Segoe UI", Roboto, sans-serif;
+    background: linear-gradient(180deg, #1b1c20, #101114); color: #f2f2f4;
+    display: flex; flex-direction: column; align-items: stretch;
+    padding: calc(14px + env(safe-area-inset-top)) 18px calc(16px + env(safe-area-inset-bottom));
+    max-width: 520px; margin-inline: auto; min-height: 100%;
+  }
+  .top { display: flex; align-items: center; gap: 8px; color: #aab0ba; font-size: 13px; padding: 4px 2px 12px; }
+  .dot { width: 9px; height: 9px; border-radius: 50%; background: #6e7480; flex: none; }
+  .dot.live { background: #2fbf71; box-shadow: 0 0 7px #2fbf71aa; }
+  .dot.err { background: #e05252; }
+  #coverWrap {
+    position: relative; aspect-ratio: 1; width: 100%; border-radius: 18px; overflow: hidden;
+    background: #23252b; box-shadow: 0 18px 45px rgba(0,0,0,.5);
+  }
+  #cover { width: 100%; height: 100%; object-fit: cover; display: block; }
+  #coverPlaceholder {
+    position: absolute; inset: 0; display: flex; align-items: center; justify-content: center;
+    font-size: 96px; color: #3d414c; user-select: none;
+  }
+  .meta { padding: 18px 2px 6px; text-align: left; }
+  #title { font-size: 23px; font-weight: 700; line-height: 1.25; margin: 0; overflow-wrap: anywhere; }
+  #artist { font-size: 16px; color: #b9bfc9; margin: 6px 0 0; overflow-wrap: anywhere; }
+  #album { font-size: 13px; color: #7d838f; margin: 3px 0 0; overflow-wrap: anywhere; }
+  .badge {
+    display: inline-block; margin-top: 10px; font-size: 12px; font-weight: 650; letter-spacing: .04em;
+    padding: 4px 10px; border-radius: 999px; background: #26282f; color: #aab0ba;
+  }
+  .badge.playing { background: #173d2a; color: #5fd99b; }
+  .controls { display: flex; align-items: center; justify-content: center; gap: 26px; margin-top: auto; padding-top: 26px; }
+  .controls button {
+    font: inherit; border: none; cursor: pointer; color: #f2f2f4; background: transparent;
+    width: 64px; height: 64px; border-radius: 50%; font-size: 30px; line-height: 1;
+    display: flex; align-items: center; justify-content: center;
+  }
+  .controls button:active { background: #2a2c33; }
+  .controls button:disabled { opacity: .35; }
+  #playBtn {
+    width: 78px; height: 78px; font-size: 36px; color: #fff;
+    background: linear-gradient(135deg, #f97316, #be183c);
+    box-shadow: 0 10px 26px rgba(190,24,60,.45);
+  }
+  #playBtn:active { background: linear-gradient(135deg, #f97316, #be183c); filter: brightness(1.15); }
+  #msg { min-height: 20px; text-align: center; font-size: 13px; color: #8f96a3; padding-top: 12px; }
+  #setup { background: #1e2026; border: 1px solid #2e313a; border-radius: 14px; padding: 16px; margin-top: 14px; }
+  #setup p { margin: 0 0 10px; font-size: 14px; line-height: 1.5; color: #c9ced8; }
+  #setup .row { display: flex; gap: 8px; }
+  #tokenInput {
+    flex: 1; min-width: 0; font: inherit; font-size: 14px; padding: 10px; border-radius: 10px;
+    border: 1px solid #34373f; background: #14161a; color: #fff;
+  }
+  #setup button { font: inherit; font-size: 14px; font-weight: 650; padding: 10px 16px; border-radius: 10px; border: none;
+    background: linear-gradient(135deg, #f97316, #be183c); color: #fff; cursor: pointer; }
+  [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+  <div class="top"><span id="connDot" class="dot"></span><span id="connText">Maple Remote</span></div>
+
+  <div id="coverWrap">
+    <div id="coverPlaceholder">♪</div>
+    <img id="cover" alt="" hidden>
+  </div>
+
+  <div class="meta">
+    <h1 id="title">Most nem szól semmi</h1>
+    <p id="artist"></p>
+    <p id="album"></p>
+    <span id="badge" class="badge">Nincs lejátszás</span>
+  </div>
+
+  <div class="controls">
+    <button id="prevBtn" aria-label="Előző" title="Előző">⏮</button>
+    <button id="playBtn" aria-label="Lejátszás / szünet" title="Lejátszás / szünet">▶</button>
+    <button id="nextBtn" aria-label="Következő" title="Következő">⏭</button>
+  </div>
+  <div id="msg"></div>
+
+  <div id="setup" hidden>
+    <p>Ehhez az oldalhoz egy csatlakozási kód (token) kell. A legegyszerűbb, ha a Brave-ben az
+       extension gombjára kattintasz, és beolvasod az aktuális QR-kódot a telefonoddal — vagy az
+       extensionben lévő <b>„Állandó könyvjelző”</b> QR-kódot, ha azt szeretnéd könyvjelvezni.
+       Ha kézzel szeretnéd beírni, másold ki ott a <b>Cím másolása</b> gombbal, a címben lévő
+       <code>t=</code> utáni rész a kód:</p>
+    <div class="row">
+      <input id="tokenInput" type="text" autocomplete="off" autocapitalize="none" placeholder="token">
+      <button id="saveTokenBtn">Mentés</button>
+    </div>
+  </div>
+
+<script>
+"use strict";
+const $ = (id) => document.getElementById(id);
+const titleEl = $("title"), artistEl = $("artist"), albumEl = $("album");
+const badgeEl = $("badge"), coverEl = $("cover"), placeholderEl = $("coverPlaceholder");
+const playBtn = $("playBtn"), prevBtn = $("prevBtn"), nextBtn = $("nextBtn");
+const msgEl = $("msg"), setupEl = $("setup"), dotEl = $("connDot"), connTextEl = $("connText");
+
+// GitHub Pages mode: the PC publishes the current tunnel address into a
+// secret Gist; this (static) page discovers it there, so the bookmarked
+// github.io address keeps working across PC reboots/tunnel restarts.
+// Fill these two constants in the deployed github-pages/index.html copy.
+const GIST_USER = "IDE_IRD_BE_A_GITHUB_FELHASZNALONEVED";
+const GIST_ID = "IDE_IRD_BE_A_GIST_ID";
+const GIST_RAW_URL = "https://gist.githubusercontent.com/" + GIST_USER + "/" + GIST_ID + "/raw/maple-tunnel.json";
+const GIST_PLACEHOLDER = GIST_ID.indexOf("IDE_IRD_BE") === 0;
+const TEST_PAGES_MODE = new URLSearchParams(location.search).has("pagesmode");
+const IS_LOCAL_ORIGIN =
+  /trycloudflare\.com$/.test(location.hostname) ||
+  location.hostname === "localhost" || location.hostname === "127.0.0.1";
+const PAGES_MODE = !IS_LOCAL_ORIGIN || TEST_PAGES_MODE;
+let apiBase = PAGES_MODE ? null : "";
+let lastDiscoverAt = 0;
+
+function getToken() {
+  const fromUrl =
+    new URLSearchParams(location.search).get("t") ||
+    new URLSearchParams(location.hash.replace(/^#/, "")).get("t");
+  if (fromUrl) {
+    try { localStorage.setItem("mapleRemoteToken", fromUrl); } catch (e) {}
+    history.replaceState(null, "", location.pathname);
+    return fromUrl;
+  }
+  try { return localStorage.getItem("mapleRemoteToken") || ""; } catch (e) { return ""; }
+}
+let token = getToken();
+let lastTitle = null;
+let lastArtwork = "";
+let lastArtworkKey = "";
+
+function setConn(mode, text) {
+  dotEl.className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
+  connTextEl.textContent = text;
+}
+
+async function discoverTunnel() {
+  if (!PAGES_MODE || GIST_PLACEHOLDER) return apiBase;
+  const now = Date.now();
+  if (apiBase && now - lastDiscoverAt < 30000) return apiBase;
+  if (now - lastDiscoverAt < 4000) return apiBase;
+  lastDiscoverAt = now;
+  try {
+    const res = await fetch(GIST_RAW_URL + "?ts=" + now, { cache: "no-store" });
+    if (!res.ok) return apiBase;
+    const data = await res.json();
+    const url = data && data.url ? String(data.url).replace(/\/+$/, "") : "";
+    if (/^https:\/\/[a-z0-9.-]+$/i.test(url)) {
+      apiBase = url;
+      return apiBase;
+    }
+  } catch (e) { /* next poll retries */ }
+  return apiBase;
+}
+
+async function api(path) {
+  if (PAGES_MODE && !apiBase) await discoverTunnel();
+  if (PAGES_MODE && !apiBase) {
+    const e = new Error("no tunnel address yet");
+    e.code = "notunnel";
+    throw e;
+  }
+  const res = await fetch(apiBase + path, { headers: token ? { "X-Maple-Token": token } : {}, cache: "no-store" });
+  if (res.status === 401) { const e = new Error("invalid token"); e.code = 401; throw e; }
+  if (!res.ok) throw new Error("HTTP " + res.status);
+  return res.json();
+}
+
+function render(np) {
+  const hasTrack = !!(np && np.title);
+  titleEl.textContent = hasTrack ? np.title : "Most nem szól semmi";
+  artistEl.textContent = hasTrack ? (np.artist || "") : "";
+  albumEl.textContent = hasTrack ? (np.album || "") : "";
+  const trackKey = hasTrack ? np.title + "|" + (np.artist || "") : "";
+  if (np && np.artwork) {
+    lastArtwork = np.artwork;
+    lastArtworkKey = trackKey;
+    if (coverEl.getAttribute("src") !== np.artwork) coverEl.src = np.artwork;
+    coverEl.hidden = false;
+    placeholderEl.hidden = true;
+  } else if (hasTrack && lastArtwork && lastArtworkKey === trackKey) {
+    // SMTC thumbnail momentarily empty for the same track - keep the
+    // current cover instead of flashing the placeholder.
+    if (coverEl.getAttribute("src") !== lastArtwork) coverEl.src = lastArtwork;
+    coverEl.hidden = false;
+    placeholderEl.hidden = true;
+  } else {
+    coverEl.hidden = true;
+    coverEl.removeAttribute("src");
+    placeholderEl.hidden = false;
+  }
+  const playing = !!(np && np.playing);
+  playBtn.textContent = playing ? "❚❚" : "▶";
+  badgeEl.textContent = !hasTrack ? "Nincs lejátszás" : playing ? "● Szól" : "❚❚ Szünetel";
+  badgeEl.classList.toggle("playing", hasTrack && playing);
+  const changed = lastTitle !== (np ? np.title || "" : "");
+  lastTitle = np ? np.title || "" : "";
+  return changed;
+}
+
+async function refresh() {
+  if (!token) {
+    setupEl.hidden = false;
+    setConn("", "Nincs csatlakozási kód");
+    return;
+  }
+  try {
+    const np = await api("/api/now-playing");
+    setupEl.hidden = true;
+    const changed = render(np);
+    setConn("live", "Maple Remote — csatlakozva");
+    msgEl.textContent = changed && np.title ? "" : msgEl.textContent === "Csatlakozási hiba…" ? "" : msgEl.textContent;
+    if (msgEl.textContent.startsWith("Kapcsolat")) msgEl.textContent = "";
+  } catch (e) {
+    if (e.code === 401) {
+      setupEl.hidden = false;
+      setConn("err", "Érvénytelen csatlakozási kód");
+      msgEl.textContent = "A mentett kód már nem érvényes — olvasd be újra a QR-kódot, vagy írd be kézzel.";
+      try { localStorage.removeItem("mapleRemoteToken"); } catch (err) {}
+      token = "";
+    } else if (e.code === "notunnel") {
+      if (PAGES_MODE) apiBase = null;
+      setConn("", "Tunnel-cím keresése…");
+      msgEl.textContent = GIST_PLACEHOLDER
+        ? "A Gist-azonosító nincs beállítva az oldalon (IDE_IRD_BE_A_GIST_ID)."
+        : "Az aktuális tunnel-cím keresése… (a PC éppen indul?)";
+    } else {
+      if (PAGES_MODE) apiBase = null; // force rediscovery on the next poll
+      setConn("err", "Kapcsolat megszakadt");
+      msgEl.textContent = "Kapcsolat megszakadt — újracsatlakozás… (fut a Maple Remote szolgáltatás a gépen?)";
+    }
+  }
+}
+
+async function control(action) {
+  if (!token) { setupEl.hidden = false; return; }
+  playBtn.disabled = prevBtn.disabled = nextBtn.disabled = true;
+  try {
+    const r = await api("/api/control?action=" + encodeURIComponent(action));
+    if (r && r.ok === false) msgEl.textContent = "A vezérlés nem sikerült.";
+  } catch (e) {
+    msgEl.textContent = "A vezérlés nem sikerült.";
+  } finally {
+    playBtn.disabled = prevBtn.disabled = nextBtn.disabled = false;
+    setTimeout(refresh, 250);
+  }
+}
+
+playBtn.addEventListener("click", () => control("playpause"));
+nextBtn.addEventListener("click", () => control("next"));
+prevBtn.addEventListener("click", () => control("prev"));
+$("saveTokenBtn").addEventListener("click", () => {
+  token = $("tokenInput").value.trim();
+  try { localStorage.setItem("mapleRemoteToken", token); } catch (e) {}
+  setupEl.hidden = true;
+  refresh();
+});
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
+
+refresh();
+setInterval(refresh, 2000);
+</script>
+</body>
+</html>
