@@ -61,6 +61,13 @@
   }
   #setup button { font: inherit; font-size: 14px; font-weight: 650; padding: 10px 16px; border-radius: 10px; border: none;
     background: linear-gradient(135deg, #f97316, #be183c); color: #fff; cursor: pointer; }
+  .bgToggle {
+    margin-top: 14px; width: 100%; font: inherit; font-size: 13.5px; font-weight: 650;
+    padding: 11px 14px; border-radius: 12px; border: 1px solid #34373f;
+    background: #1e2026; color: #c9ced8; cursor: pointer;
+  }
+  .bgToggle[aria-pressed="true"] { background: #173d2a; color: #5fd99b; border-color: #245c3f; }
+  .bgHint { font-size: 12px; color: #7d838f; text-align: center; margin: 8px 4px 0; line-height: 1.5; }
   [hidden] { display: none !important; }
 </style>
 </head>
@@ -86,6 +93,10 @@
   </div>
   <div id="msg"></div>
 
+  <button id="bgBtn" class="bgToggle" aria-pressed="false">Háttér mód: kikapcsolva</button>
+  <p id="bgHint" class="bgHint" hidden>Bekapcsolt háttér móddal a telefon Lock Screen / Vezérlőközpont felületén is megjelenik a borító, cím, előadó és a vezérlőgombok. iPhone-on zároláskor az oldal frissítése szünetelhet, újra megnyitáskor szinkronizál.</p>
+  <audio id="bgAudio" loop playsinline preload="auto"></audio>
+
   <div id="setup" hidden>
     <p>Ehhez az oldalhoz egy csatlakozási kód (token) kell. A legegyszerűbb, ha a Brave-ben az
        extension gombjára kattintasz, és beolvasod az aktuális QR-kódot a telefonoddal — vagy az
@@ -108,7 +119,7 @@ const msgEl = $("msg"), setupEl = $("setup"), dotEl = $("connDot"), connTextEl =
 
 // GitHub Pages mode: the PC publishes the current tunnel address into a
 // secret Gist; this (static) page discovers it there, so the bookmarked
-// github.io address keeps working across PC reboots/tunnel restarts.https://gist.github.com/Domcso07/d7c94fd3888f3345f91ade6fa59b68cc
+// github.io address keeps working across PC reboots/tunnel restarts.
 // Fill these two constants in the deployed github-pages/index.html copy.
 const GIST_USER = "Domcso07";
 const GIST_ID = "d7c94fd3888f3345f91ade6fa59b68cc";
@@ -137,6 +148,13 @@ let token = getToken();
 let lastTitle = null;
 let lastArtwork = "";
 let lastArtworkKey = "";
+let lastNp = null;
+let bgEnabled = false;
+let bgAudioUrl = null;
+let lastMediaKey = "";
+const bgAudio = $("bgAudio");
+const bgBtn = $("bgBtn");
+const bgHint = $("bgHint");
 
 function setConn(mode, text) {
   dotEl.className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
@@ -204,8 +222,62 @@ function render(np) {
   badgeEl.classList.toggle("playing", hasTrack && playing);
   const changed = lastTitle !== (np ? np.title || "" : "");
   lastTitle = np ? np.title || "" : "";
+  updateMediaSession(np);
   return changed;
 }
+
+function makeSilentWavUrl() {
+  // 1 second of silence as a WAV blob - inaudible, but counts as real
+  // playback for the system media session (Lock Screen / Control Center).
+  const sampleRate = 8000;
+  const samples = sampleRate;
+  const buffer = new ArrayBuffer(44 + samples);
+  const view = new DataView(buffer);
+  const writeStr = (off, s) => { for (let i = 0; i < s.length; i++) view.setUint8(off + i, s.charCodeAt(i)); };
+  writeStr(0, "RIFF");
+  view.setUint32(4, 36 + samples, true);
+  writeStr(8, "WAVE");
+  writeStr(12, "fmt ");
+  view.setUint32(16, 16, true);
+  view.setUint16(20, 1, true); // PCM
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, sampleRate, true);
+  view.setUint32(28, sampleRate, true);
+  view.setUint16(32, 1, true);
+  view.setUint16(34, 8, true);
+  writeStr(36, "data");
+  view.setUint32(40, samples, true);
+  for (let i = 0; i < samples; i++) view.setUint8(44 + i, 0x80); // 8-bit silence
+  return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
+}
+
+function updateMediaSession(np) {
+  if (!bgEnabled || !("mediaSession" in navigator)) return;
+  try {
+    const hasTrack = !!(np && np.title);
+    const key = hasTrack ? np.title + "|" + (np.artist || "") + "|" + (np.artwork || "").length + ":" + (np.artwork || "").slice(-32) : "";
+    if (key !== lastMediaKey) {
+      lastMediaKey = key;
+      navigator.mediaSession.metadata = hasTrack ? new MediaMetadata({
+        title: np.title,
+        artist: np.artist || "",
+        album: np.album || "",
+        artwork: np.artwork ? [{ src: np.artwork }] : []
+      }) : null;
+    }
+    navigator.mediaSession.playbackState = hasTrack && np.playing ? "playing" : "paused";
+  } catch (e) { /* system UI is best-effort */ }
+}
+
+function setMediaHandler(action, fn) {
+  if (!("mediaSession" in navigator)) return;
+  try { navigator.mediaSession.setActionHandler(action, fn); } catch (e) { }
+}
+setMediaHandler("play", () => control("play"));
+setMediaHandler("pause", () => control("pause"));
+setMediaHandler("previoustrack", () => control("prev"));
+setMediaHandler("nexttrack", () => control("next"));
+setMediaHandler("stop", () => control("pause"));
 
 async function refresh() {
   if (!token) {
@@ -215,6 +287,7 @@ async function refresh() {
   }
   try {
     const np = await api("/api/now-playing");
+    lastNp = np;
     setupEl.hidden = true;
     const changed = render(np);
     setConn("live", "Maple Remote — csatlakozva");
@@ -264,6 +337,40 @@ $("saveTokenBtn").addEventListener("click", () => {
   setupEl.hidden = true;
   refresh();
 });
+bgBtn.addEventListener("click", async () => {
+  if (!bgEnabled) {
+    try {
+      if (!bgAudioUrl) bgAudioUrl = makeSilentWavUrl();
+      bgAudio.src = bgAudioUrl;
+      bgAudio.loop = true;
+      await bgAudio.play();
+      bgEnabled = true;
+      bgBtn.setAttribute("aria-pressed", "true");
+      bgBtn.textContent = "Háttér mód bekapcsolva — koppints a kikapcsoláshoz";
+      bgHint.hidden = false;
+      lastMediaKey = "";
+      if (lastNp) updateMediaSession(lastNp);
+      msgEl.textContent = "Háttér mód aktív: a Lock Screen / Vezérlőközpont felületén is megjelenik a vezérlés.";
+    } catch (e) {
+      msgEl.textContent = "A háttér mód nem indulhatott el ezen a böngészőn.";
+    }
+  } else {
+    bgEnabled = false;
+    try { bgAudio.pause(); } catch (e) {}
+    bgBtn.setAttribute("aria-pressed", "false");
+    bgBtn.textContent = "Háttér mód: kikapcsolva";
+    bgHint.hidden = true;
+    lastMediaKey = "";
+    try {
+      if ("mediaSession" in navigator) {
+        navigator.mediaSession.playbackState = "paused";
+        navigator.mediaSession.metadata = null;
+      }
+    } catch (e) {}
+    msgEl.textContent = "";
+  }
+});
+
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 
 refresh();
