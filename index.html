@@ -258,6 +258,7 @@ function updateMediaSession(np) {
     const key = hasTrack ? np.title + "|" + (np.artist || "") + "|" + (np.artwork || "").length + ":" + (np.artwork || "").slice(-32) : "";
     if (key !== lastMediaKey) {
       lastMediaKey = key;
+      try { if ("setPositionState" in navigator.mediaSession) navigator.mediaSession.setPositionState(null); } catch (e) {}
       navigator.mediaSession.metadata = hasTrack ? new MediaMetadata({
         title: np.title,
         artist: np.artist || "",
@@ -273,11 +274,19 @@ function setMediaHandler(action, fn) {
   if (!("mediaSession" in navigator)) return;
   try { navigator.mediaSession.setActionHandler(action, fn); } catch (e) { }
 }
-setMediaHandler("play", () => control("play"));
-setMediaHandler("pause", () => control("pause"));
-setMediaHandler("previoustrack", () => control("prev"));
-setMediaHandler("nexttrack", () => control("next"));
-setMediaHandler("stop", () => control("pause"));
+function registerMediaHandlers() {
+  setMediaHandler("play", () => control("play"));
+  setMediaHandler("pause", () => control("pause"));
+  setMediaHandler("previoustrack", () => control("prev"));
+  setMediaHandler("nexttrack", () => control("next"));
+  setMediaHandler("stop", () => control("pause"));
+  // iOS shows ±10s seek buttons for a single seekable audio element
+  // instead of track-skip buttons - map those buttons to prev/next
+  // track control on the PC (labels stay "10s" on iOS, function is skip).
+  setMediaHandler("seekbackward", () => control("prev"));
+  setMediaHandler("seekforward", () => control("next"));
+}
+registerMediaHandlers();
 
 async function refresh() {
   if (!token) {
@@ -337,37 +346,46 @@ $("saveTokenBtn").addEventListener("click", () => {
   setupEl.hidden = true;
   refresh();
 });
+let bgToggling = false;
 bgBtn.addEventListener("click", async () => {
-  if (!bgEnabled) {
-    try {
+  if (bgToggling) return;
+  bgToggling = true;
+  bgBtn.disabled = true;
+  try {
+    if (!bgEnabled) {
       if (!bgAudioUrl) bgAudioUrl = makeSilentWavUrl();
       bgAudio.src = bgAudioUrl;
       bgAudio.loop = true;
       await bgAudio.play();
       bgEnabled = true;
+      registerMediaHandlers(); // re-register now that playback (the session) exists
       bgBtn.setAttribute("aria-pressed", "true");
       bgBtn.textContent = "Háttér mód bekapcsolva — koppints a kikapcsoláshoz";
       bgHint.hidden = false;
       lastMediaKey = "";
       if (lastNp) updateMediaSession(lastNp);
       msgEl.textContent = "Háttér mód aktív: a Lock Screen / Vezérlőközpont felületén is megjelenik a vezérlés.";
-    } catch (e) {
-      msgEl.textContent = "A háttér mód nem indulhatott el ezen a böngészőn.";
+    } else {
+      bgEnabled = false;
+      try { bgAudio.pause(); } catch (e) {}
+      bgBtn.setAttribute("aria-pressed", "false");
+      bgBtn.textContent = "Háttér mód: kikapcsolva";
+      bgHint.hidden = true;
+      lastMediaKey = "";
+      try {
+        if ("mediaSession" in navigator) {
+          navigator.mediaSession.playbackState = "paused";
+          navigator.mediaSession.metadata = null;
+        }
+      } catch (e) {}
+      msgEl.textContent = "";
     }
-  } else {
+  } catch (e) {
     bgEnabled = false;
-    try { bgAudio.pause(); } catch (e) {}
-    bgBtn.setAttribute("aria-pressed", "false");
-    bgBtn.textContent = "Háttér mód: kikapcsolva";
-    bgHint.hidden = true;
-    lastMediaKey = "";
-    try {
-      if ("mediaSession" in navigator) {
-        navigator.mediaSession.playbackState = "paused";
-        navigator.mediaSession.metadata = null;
-      }
-    } catch (e) {}
-    msgEl.textContent = "";
+    msgEl.textContent = "A háttér mód nem indulhatott el ezen a böngészőn.";
+  } finally {
+    bgToggling = false;
+    bgBtn.disabled = false;
   }
 });
 
