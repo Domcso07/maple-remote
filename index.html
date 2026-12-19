@@ -97,6 +97,10 @@
   <p id="bgHint" class="bgHint" hidden>Bekapcsolt háttér móddal a telefon Lock Screen / Vezérlőközpont felületén is megjelenik a borító, cím, előadó és a vezérlőgombok. iPhone-on zároláskor az oldal frissítése szünetelhet, újra megnyitáskor szinkronizál.</p>
   <audio id="bgAudio" loop playsinline preload="auto"></audio>
 
+  <button id="audioBtn" class="bgToggle" aria-pressed="false">Hang a telefonra: kikapcsolva</button>
+  <p id="audioHint" class="bgHint" hidden>A telefon most a PC rendszerhangját játssza (néhány másodperc késleltetéssel). Ha a PC hangszórója is szól, a késleltetés miatt visszhang lehet — némítsd a PC kimenetét, ha zavar.</p>
+  <audio id="phoneAudio" preload="none"></audio>
+
   <div id="setup" hidden>
     <p>Ehhez az oldalhoz egy csatlakozási kód (token) kell. A legegyszerűbb, ha a Brave-ben az
        extension gombjára kattintasz, és beolvasod az aktuális QR-kódot a telefonoddal — vagy az
@@ -155,6 +159,11 @@ let lastMediaKey = "";
 const bgAudio = $("bgAudio");
 const bgBtn = $("bgBtn");
 const bgHint = $("bgHint");
+const audioBtn = $("audioBtn");
+const audioHint = $("audioHint");
+const phoneAudio = $("phoneAudio");
+let audioEnabled = false;
+let audioToggling = false;
 
 function setConn(mode, text) {
   dotEl.className = "dot" + (mode === "live" ? " live" : mode === "err" ? " err" : "");
@@ -309,6 +318,7 @@ async function refresh() {
       msgEl.textContent = "A mentett kód már nem érvényes — olvasd be újra a QR-kódot, vagy írd be kézzel.";
       try { localStorage.removeItem("mapleRemoteToken"); } catch (err) {}
       token = "";
+      if (audioEnabled) stopAudioStream();
     } else if (e.code === "notunnel") {
       if (PAGES_MODE) apiBase = null;
       setConn("", "Tunnel-cím keresése…");
@@ -386,6 +396,56 @@ bgBtn.addEventListener("click", async () => {
   } finally {
     bgToggling = false;
     bgBtn.disabled = false;
+  }
+});
+
+function stopAudioStream() {
+  audioEnabled = false;
+  try { phoneAudio.pause(); } catch (e) {}
+  phoneAudio.removeAttribute("src");
+  try { phoneAudio.load(); } catch (e) {}
+  audioBtn.setAttribute("aria-pressed", "false");
+  audioBtn.textContent = "Hang a telefonra: kikapcsolva";
+  audioHint.hidden = true;
+}
+
+phoneAudio.addEventListener("error", () => {
+  if (audioEnabled) {
+    stopAudioStream();
+    msgEl.textContent = "A hangfolyam megszakadt — kapcsold be újra a „Hang a telefonra” gombbal.";
+  }
+});
+
+audioBtn.addEventListener("click", async () => {
+  if (audioToggling) return;
+  audioToggling = true;
+  audioBtn.disabled = true;
+  try {
+    if (!audioEnabled) {
+      if (!token) { setupEl.hidden = false; return; }
+      let base = apiBase;
+      if (PAGES_MODE && !base) base = await discoverTunnel();
+      if (PAGES_MODE && !base) {
+        msgEl.textContent = "Az aktuális tunnel-cím keresése… próbáld újra pillanatok múlva.";
+        return;
+      }
+      phoneAudio.src = base + "/audio-stream?t=" + encodeURIComponent(token);
+      await phoneAudio.play();
+      audioEnabled = true;
+      audioBtn.setAttribute("aria-pressed", "true");
+      audioBtn.textContent = "Hang a telefonra: bekapcsolva — koppints a kikapcsoláshoz";
+      audioHint.hidden = false;
+      msgEl.textContent = "Hangfolyam aktív: a PC hangja a telefonon szól.";
+    } else {
+      stopAudioStream();
+      msgEl.textContent = "";
+    }
+  } catch (e) {
+    stopAudioStream();
+    msgEl.textContent = "A hangfolyam nem indulhatott el — próbáld újra.";
+  } finally {
+    audioToggling = false;
+    audioBtn.disabled = false;
   }
 });
 
