@@ -108,10 +108,10 @@ const msgEl = $("msg"), setupEl = $("setup"), dotEl = $("connDot"), connTextEl =
 
 // GitHub Pages mode: the PC publishes the current tunnel address into a
 // secret Gist; this (static) page discovers it there, so the bookmarked
-// github.io address keeps working across PC reboots/tunnel restarts.
+// github.io address keeps working across PC reboots/tunnel restarts.https://gist.github.com/Domcso07/d7c94fd3888f3345f91ade6fa59b68cc
 // Fill these two constants in the deployed github-pages/index.html copy.
-const GIST_USER = "IDE_IRD_BE_A_GITHUB_FELHASZNALONEVED";
-const GIST_ID = "IDE_IRD_BE_A_GIST_ID";
+const GIST_USER = "Domcso07";
+const GIST_ID = "d7c94fd3888f3345f91ade6fa59b68cc";
 const GIST_RAW_URL = "https://gist.githubusercontent.com/" + GIST_USER + "/" + GIST_ID + "/raw/maple-tunnel.json";
 const GIST_PLACEHOLDER = GIST_ID.indexOf("IDE_IRD_BE") === 0;
 const TEST_PAGES_MODE = new URLSearchParams(location.search).has("pagesmode");
