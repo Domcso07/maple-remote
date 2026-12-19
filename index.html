@@ -136,6 +136,19 @@ const IS_LOCAL_ORIGIN =
 const PAGES_MODE = !IS_LOCAL_ORIGIN || TEST_PAGES_MODE;
 let apiBase = PAGES_MODE ? null : "";
 let lastDiscoverAt = 0;
+let ws = null;
+let wsReady = false;
+let wsConnecting = false;
+let wsReconnectTimer = null;
+let wsPingTimer = null;
+let lastWsActivity = 0;
+let wsSeq = 0;
+let wsAudioFormat = null;
+let audioCtx = null;
+let nextPlayTime = 0;
+const scheduledSources = new Set();
+let audioMode = null; // "ws" | "http" | null
+let audioWanted = false;
 
 function getToken() {
   const fromUrl =
@@ -149,6 +162,7 @@ function getToken() {
   try { return localStorage.getItem("mapleRemoteToken") || ""; } catch (e) { return ""; }
 }
 let token = getToken();
+const CLIENT_ID = Math.random().toString(16).slice(2) + "-" + Date.now().toString(16);
 let lastTitle = null;
 let lastArtwork = "";
 let lastArtworkKey = "";
@@ -196,7 +210,9 @@ async function api(path) {
     e.code = "notunnel";
     throw e;
   }
-  const res = await fetch(apiBase + path, { headers: token ? { "X-Maple-Token": token } : {}, cache: "no-store" });
+  const headers = { "X-Maple-Client": CLIENT_ID };
+  if (token) headers["X-Maple-Token"] = token;
+  const res = await fetch(apiBase + path, { headers, cache: "no-store" });
   if (res.status === 401) { const e = new Error("invalid token"); e.code = 401; throw e; }
   if (!res.ok) throw new Error("HTTP " + res.status);
   return res.json();
@@ -231,7 +247,8 @@ function render(np) {
   badgeEl.classList.toggle("playing", hasTrack && playing);
   const changed = lastTitle !== (np ? np.title || "" : "");
   lastTitle = np ? np.title || "" : "";
-  updateMediaSession(np);
+  const effectiveArtwork = (np && np.artwork) ? np.artwork : (hasTrack && lastArtworkKey === trackKey ? lastArtwork : "");
+  updateMediaSession(np, effectiveArtwork);
   return changed;
 }
 
@@ -260,11 +277,12 @@ function makeSilentWavUrl() {
   return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
 }
 
-function updateMediaSession(np) {
+function updateMediaSession(np, effectiveArtwork) {
   if (!bgEnabled || !("mediaSession" in navigator)) return;
+  const artwork = effectiveArtwork !== undefined ? effectiveArtwork : (np ? np.artwork : "");
   try {
     const hasTrack = !!(np && np.title);
-    const key = hasTrack ? np.title + "|" + (np.artist || "") + "|" + (np.artwork || "").length + ":" + (np.artwork || "").slice(-32) : "";
+    const key = hasTrack ? np.title + "|" + (np.artist || "") + "|" + (artwork || "").length + ":" + (artwork || "").slice(-32) : "";
     if (key !== lastMediaKey) {
       lastMediaKey = key;
       try { if ("setPositionState" in navigator.mediaSession) navigator.mediaSession.setPositionState(null); } catch (e) {}
@@ -272,7 +290,7 @@ function updateMediaSession(np) {
         title: np.title,
         artist: np.artist || "",
         album: np.album || "",
-        artwork: np.artwork ? [{ src: np.artwork }] : []
+        artwork: artwork ? [{ src: artwork }] : []
       }) : null;
     }
     navigator.mediaSession.playbackState = hasTrack && np.playing ? "playing" : "paused";
@@ -297,12 +315,152 @@ function registerMediaHandlers() {
 }
 registerMediaHandlers();
 
+function wsUrlFor(base) {
+  if (!base) {
+    const proto = location.protocol === "https:" ? "wss:" : "ws:";
+    return proto + "//" + location.host + "/ws?t=" + encodeURIComponent(token);
+  }
+  const u = new URL(base);
+  u.protocol = u.protocol === "https:" ? "wss:" : "ws:";
+  u.pathname = "/ws";
+  u.search = "?t=" + encodeURIComponent(token);
+  u.hash = "";
+  return u.toString();
+}
+
+function sendWs(obj) {
+  if (ws && ws.readyState === 1) {
+    try { ws.send(JSON.stringify(obj)); return true; } catch (e) { }
+  }
+  return false;
+}
+
+function scheduleWsReconnect(ms) {
+  if (wsReconnectTimer) clearTimeout(wsReconnectTimer);
+  wsReconnectTimer = setTimeout(() => connectWs(), ms);
+}
+
+async function ensureAudioCtx() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    if (!AC) throw new Error("no audiocontext");
+    audioCtx = new AC();
+  }
+  if (audioCtx.state === "suspended") await audioCtx.resume();
+}
+
+function stopScheduledAudio() {
+  scheduledSources.forEach((s) => { try { s.stop(); } catch (e) {} });
+  scheduledSources.clear();
+  nextPlayTime = 0;
+}
+
+function handleAudioChunk(arrayBuffer) {
+  if (!audioEnabled || audioMode !== "ws" || !audioCtx || !wsAudioFormat) return;
+  const channels = Math.max(1, wsAudioFormat.channels || 2);
+  const int16 = new Int16Array(arrayBuffer);
+  const frames = Math.floor(int16.length / channels);
+  if (frames <= 0) return;
+  const buffer = audioCtx.createBuffer(channels, frames, wsAudioFormat.rate);
+  for (let ch = 0; ch < channels; ch++) {
+    const data = buffer.getChannelData(ch);
+    for (let i = 0; i < frames; i++) data[i] = int16[i * channels + ch] / 32768;
+  }
+  const now = audioCtx.currentTime;
+  if (nextPlayTime < now + 0.08) nextPlayTime = now + 0.25;
+  if (nextPlayTime > now + 2.5) return; // too far ahead - drop (stall recovery)
+  const src = audioCtx.createBufferSource();
+  src.buffer = buffer;
+  src.connect(audioCtx.destination);
+  src.onended = () => { scheduledSources.delete(src); };
+  scheduledSources.add(src);
+  try { src.start(nextPlayTime); } catch (e) { scheduledSources.delete(src); return; }
+  nextPlayTime += frames / wsAudioFormat.rate;
+}
+
+async function connectWs() {
+  if (wsConnecting || wsReady || !token) return;
+  if (ws && (ws.readyState === 0 || ws.readyState === 1)) return;
+  wsConnecting = true;
+  try {
+    let base = apiBase;
+    if (PAGES_MODE && !base) base = await discoverTunnel();
+    if (PAGES_MODE && !base) { wsConnecting = false; scheduleWsReconnect(5000); return; }
+    const sock = new WebSocket(wsUrlFor(base || ""));
+    ws = sock;
+    sock.binaryType = "arraybuffer";
+    sock.onopen = () => {
+      wsReady = true;
+      wsConnecting = false;
+      lastWsActivity = Date.now();
+      document.body.dataset.ws = "on";
+      if (wsPingTimer) clearInterval(wsPingTimer);
+      wsPingTimer = setInterval(() => { if (sock.readyState === 1) sendWs({ type: "ping" }); }, 10000);
+      if (audioWanted && audioMode === "ws") {
+        sendWs({ type: "audio", enabled: true });
+        nextPlayTime = 0;
+      }
+    };
+    sock.onmessage = (ev) => {
+      lastWsActivity = Date.now();
+      if (ev.data instanceof ArrayBuffer) { handleAudioChunk(ev.data); return; }
+      let msg;
+      try { msg = JSON.parse(ev.data); } catch (e) { return; }
+      if (msg.type === "pong") return;
+      if (msg.type === "hello") {
+        if (msg.audio) wsAudioFormat = msg.audio;
+        if (msg.nowPlaying) {
+          lastNp = msg.nowPlaying;
+          render(msg.nowPlaying);
+          setupEl.hidden = true;
+          setConn("live", "Maple Remote — csatlakozva");
+        }
+        return;
+      }
+      if (msg.type === "audio-format") {
+        wsAudioFormat = { rate: msg.rate, channels: msg.channels };
+        nextPlayTime = 0;
+        return;
+      }
+      if (msg.type === "now-playing" && msg.data) {
+        lastNp = msg.data;
+        render(msg.data);
+        setupEl.hidden = true;
+        setConn("live", "Maple Remote — csatlakozva");
+      }
+    };
+    sock.onerror = () => { try { sock.close(); } catch (e) {} };
+    sock.onclose = () => {
+      if (ws !== sock) return;
+      ws = null;
+      wsReady = false;
+      wsConnecting = false;
+      document.body.dataset.ws = "off";
+      if (wsPingTimer) { clearInterval(wsPingTimer); wsPingTimer = null; }
+      stopScheduledAudio();
+      scheduleWsReconnect(5000);
+    };
+  } catch (e) {
+    wsConnecting = false;
+    scheduleWsReconnect(5000);
+  }
+}
+
 async function refresh() {
   if (!token) {
     setupEl.hidden = false;
     setConn("", "Nincs csatlakozási kód");
     return;
   }
+  if (wsReady) {
+    if (Date.now() - lastWsActivity > 30000) {
+      try { ws.close(); } catch (e) {}
+      wsReady = false;
+    } else {
+      return; // metadata arrives via WebSocket push
+    }
+  }
+  if (!wsConnecting) connectWs();
   try {
     const np = await api("/api/now-playing");
     lastNp = np;
@@ -336,6 +494,10 @@ async function refresh() {
 async function control(action) {
   if (!token) { setupEl.hidden = false; return; }
   playBtn.disabled = prevBtn.disabled = nextBtn.disabled = true;
+  if (wsReady && sendWs({ type: "control", action, id: ++wsSeq })) {
+    setTimeout(() => { playBtn.disabled = prevBtn.disabled = nextBtn.disabled = false; }, 450);
+    return;
+  }
   try {
     const r = await api("/api/control?action=" + encodeURIComponent(action));
     if (r && r.ok === false) msgEl.textContent = "A vezérlés nem sikerült.";
@@ -354,6 +516,7 @@ $("saveTokenBtn").addEventListener("click", () => {
   token = $("tokenInput").value.trim();
   try { localStorage.setItem("mapleRemoteToken", token); } catch (e) {}
   setupEl.hidden = true;
+  connectWs();
   refresh();
 });
 let bgToggling = false;
@@ -373,7 +536,7 @@ bgBtn.addEventListener("click", async () => {
       bgBtn.textContent = "Háttér mód bekapcsolva — koppints a kikapcsoláshoz";
       bgHint.hidden = false;
       lastMediaKey = "";
-      if (lastNp) updateMediaSession(lastNp);
+      if (lastNp) updateMediaSession(lastNp, lastNp.artwork || lastArtwork);
       msgEl.textContent = "Háttér mód aktív: a Lock Screen / Vezérlőközpont felületén is megjelenik a vezérlés.";
     } else {
       bgEnabled = false;
@@ -401,16 +564,24 @@ bgBtn.addEventListener("click", async () => {
 
 function stopAudioStream() {
   audioEnabled = false;
-  try { phoneAudio.pause(); } catch (e) {}
-  phoneAudio.removeAttribute("src");
-  try { phoneAudio.load(); } catch (e) {}
+  audioWanted = false;
+  if (audioMode === "ws") {
+    sendWs({ type: "audio", enabled: false });
+    stopScheduledAudio();
+    if (audioCtx) { try { audioCtx.suspend(); } catch (e) {} }
+  } else {
+    try { phoneAudio.pause(); } catch (e) {}
+    phoneAudio.removeAttribute("src");
+    try { phoneAudio.load(); } catch (e) {}
+  }
+  audioMode = null;
   audioBtn.setAttribute("aria-pressed", "false");
   audioBtn.textContent = "Hang a telefonra: kikapcsolva";
   audioHint.hidden = true;
 }
 
 phoneAudio.addEventListener("error", () => {
-  if (audioEnabled) {
+  if (audioEnabled && audioMode === "http") {
     stopAudioStream();
     msgEl.textContent = "A hangfolyam megszakadt — kapcsold be újra a „Hang a telefonra” gombbal.";
   }
@@ -423,15 +594,26 @@ audioBtn.addEventListener("click", async () => {
   try {
     if (!audioEnabled) {
       if (!token) { setupEl.hidden = false; return; }
-      let base = apiBase;
-      if (PAGES_MODE && !base) base = await discoverTunnel();
-      if (PAGES_MODE && !base) {
-        msgEl.textContent = "Az aktuális tunnel-cím keresése… próbáld újra pillanatok múlva.";
-        return;
+      if (wsReady) {
+        await ensureAudioCtx();
+        audioMode = "ws";
+        audioWanted = true;
+        audioEnabled = true;
+        stopScheduledAudio();
+        if (!sendWs({ type: "audio", enabled: true })) throw new Error("ws send failed");
+      } else {
+        let base = apiBase;
+        if (PAGES_MODE && !base) base = await discoverTunnel();
+        if (PAGES_MODE && !base) {
+          msgEl.textContent = "Az aktuális tunnel-cím keresése… próbáld újra pillanatok múlva.";
+          return;
+        }
+        phoneAudio.src = base + "/audio-stream?t=" + encodeURIComponent(token);
+        await phoneAudio.play();
+        audioMode = "http";
+        audioWanted = true;
+        audioEnabled = true;
       }
-      phoneAudio.src = base + "/audio-stream?t=" + encodeURIComponent(token);
-      await phoneAudio.play();
-      audioEnabled = true;
       audioBtn.setAttribute("aria-pressed", "true");
       audioBtn.textContent = "Hang a telefonra: bekapcsolva — koppints a kikapcsoláshoz";
       audioHint.hidden = false;
@@ -442,7 +624,7 @@ audioBtn.addEventListener("click", async () => {
     }
   } catch (e) {
     stopAudioStream();
-    msgEl.textContent = "A hangfolyam nem indulhatott el — próbáld újra.";
+    msgEl.textContent = "A hangfolyam nem indulhatott el" + (e && e.name ? " (" + e.name + ")" : "") + " — próbáld újra.";
   } finally {
     audioToggling = false;
     audioBtn.disabled = false;
@@ -451,6 +633,7 @@ audioBtn.addEventListener("click", async () => {
 
 document.addEventListener("visibilitychange", () => { if (!document.hidden) refresh(); });
 
+connectWs();
 refresh();
 setInterval(refresh, 2000);
 </script>
